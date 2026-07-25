@@ -6,26 +6,58 @@ export interface Env {
 const REALM = "put username and password";
 
 /**
- * Authorization ヘッダーから Basic 認証の資格情報を検証する
+ * Compares two strings in constant time via their SHA-256 digests.
+ * Hashing first keeps both operands at a fixed 32 bytes, so timingSafeEqual
+ * never throws on a length mismatch and the input length is not leaked.
  */
-function isAuthorized(request: Request, env: Env): boolean {
+async function constantTimeEqual(a: string, b: string): Promise<boolean> {
+  const encoder = new TextEncoder();
+  const [digestA, digestB] = await Promise.all([
+    crypto.subtle.digest("SHA-256", encoder.encode(a)),
+    crypto.subtle.digest("SHA-256", encoder.encode(b)),
+  ]);
+
+  return crypto.subtle.timingSafeEqual(digestA, digestB);
+}
+
+/**
+ * Verifies the Basic auth credentials carried in the Authorization header.
+ */
+async function isAuthorized(request: Request, env: Env): Promise<boolean> {
   const authHeader = request.headers.get("Authorization");
   if (!authHeader || !authHeader.startsWith("Basic ")) {
     return false;
   }
 
-  const encoded = authHeader.slice(6); // "Basic " の後ろ
-  const decoded = atob(encoded);
-  const [username, ...rest] = decoded.split(":");
-  const password = rest.join(":"); // パスワードに ":" が含まれるケースに対応
+  const encoded = authHeader.slice(6); // length of "Basic "
+  let decoded: string;
+  try {
+    decoded = atob(encoded);
+  } catch {
+    // Treat a malformed base64 header as a 401 rather than letting it 500
+    return false;
+  }
 
-  return username === env.BASIC_AUTH_USER && password === env.BASIC_AUTH_PASS;
+  const separatorIndex = decoded.indexOf(":");
+  if (separatorIndex === -1) {
+    return false;
+  }
+
+  const username = decoded.slice(0, separatorIndex);
+  const password = decoded.slice(separatorIndex + 1); // split on the first ":" only, so passwords may contain ":"
+
+  // Evaluate both comparisons unconditionally to avoid short-circuiting
+  const [userMatches, passwordMatches] = await Promise.all([
+    constantTimeEqual(username, env.BASIC_AUTH_USER),
+    constantTimeEqual(password, env.BASIC_AUTH_PASS),
+  ]);
+
+  return userMatches && passwordMatches;
 }
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    // Basic 認証チェック
-    if (!isAuthorized(request, env)) {
+    if (!(await isAuthorized(request, env))) {
       return new Response("Unauthorized", {
         status: 401,
         headers: {
@@ -34,7 +66,7 @@ export default {
       });
     }
 
-    // 認証通過後はオリジンへプロキシ
+    // Authenticated: proxy through to the origin
     return fetch(request);
   },
 };
